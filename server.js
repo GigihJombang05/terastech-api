@@ -19,7 +19,10 @@ const pool = new Pool({
   ssl: isLocalDb ? false : { rejectUnauthorized: false },
 });
 
-const PROJECT_DOCS_ROOT = path.resolve(__dirname, '..', 'ai-landing-generator');
+const PROJECT_DOCS_ROOT = process.env.PROJECT_DOCS_ROOT
+  ? path.resolve(process.env.PROJECT_DOCS_ROOT)
+  : path.resolve(__dirname, '..', 'ai-landing-generator');
+const IS_VERCEL = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
 
 // Cek koneksi database
 app.get('/api/health', async (req, res) => {
@@ -181,46 +184,224 @@ app.post('/api/payment-proofs', async (req, res) => {
   }
 });
 
-// 8. Sinkronisasi Otomatis AGENTS.md (Prompt & Riwayat Revisi Klien)
-app.post('/api/docs/agents', async (req, res) => {
-  const { content } = req.body || {};
+// Helper: auto-commit AGENTS.md / PRD.md ke repository GitHub via Contents API
+async function commitDocToGitHub(fileName, content, commitMessage) {
+  const token = (process.env.GITHUB_TOKEN || '').trim();
+  const owner = (process.env.GITHUB_OWNER || 'gigihjombang05').trim();
+  const repo = (process.env.GITHUB_REPO || 'ai-landing-generator').trim();
+  const branch = (process.env.GITHUB_BRANCH || 'main').trim();
+
+  if (!token) {
+    return { synced: false, reason: 'GITHUB_TOKEN not configured' };
+  }
+
+  const endpoint = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encodeURIComponent(fileName)}`;
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    Accept: 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28',
+    'User-Agent': 'terastech-api',
+    'Content-Type': 'application/json',
+  };
+
+  const base64Content = Buffer.from(content, 'utf8').toString('base64');
+  const maxAttempts = 2;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      // 1. Ambil SHA file saat ini di GitHub (jika sudah ada)
+      let sha;
+      const getRes = await fetch(
+        `${endpoint}?ref=${encodeURIComponent(branch)}`,
+        { method: 'GET', headers }
+      );
+
+      if (getRes.ok) {
+        const existing = await getRes.json();
+        sha = existing && typeof existing.sha === 'string' ? existing.sha : undefined;
+      } else if (getRes.status !== 404) {
+        const errText = await getRes.text().catch(() => '');
+        return {
+          synced: false,
+          status: getRes.status,
+          reason: `GitHub GET gagal (HTTP ${getRes.status})${errText ? `: ${errText.slice(0, 180)}` : ''}`,
+        };
+      }
+
+      // 2. Commit isi file terbaru via PUT
+      const putRes = await fetch(endpoint, {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({
+          message: commitMessage,
+          content: base64Content,
+          branch,
+          ...(sha ? { sha } : {}),
+        }),
+      });
+
+      if (putRes.ok) {
+        const putData = await putRes.json().catch(() => ({}));
+        return {
+          synced: true,
+          owner,
+          repo,
+          branch,
+          sha: putData?.content?.sha || null,
+          commitSha: putData?.commit?.sha || null,
+          htmlUrl: putData?.content?.html_url || null,
+        };
+      }
+
+      // Retry sekali jika terjadi race condition 409 saat AGENTS.md & PRD.md di-commit bersamaan
+      if (putRes.status === 409 && attempt < maxAttempts) {
+        await new Promise((resolve) => setTimeout(resolve, 650));
+        continue;
+      }
+
+      const errText = await putRes.text().catch(() => '');
+      return {
+        synced: false,
+        status: putRes.status,
+        reason: `GitHub PUT gagal (HTTP ${putRes.status})${errText ? `: ${errText.slice(0, 180)}` : ''}`,
+      };
+    } catch (err) {
+      if (attempt < maxAttempts) {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        continue;
+      }
+      return {
+        synced: false,
+        reason: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  return { synced: false, reason: 'Gagal sinkronisasi ke GitHub setelah retry.' };
+}
+
+// Helper aman: tulis file proyek langsung di lokal, auto-commit ke GitHub jika token tersedia, & fallback ke PostgreSQL
+async function handleProjectDocSync(docType, req, res) {
+  const {
+    content,
+    slug,
+    siteSlug,
+    brandName,
+    promptText,
+    actionType,
+  } = req.body || {};
+
   if (typeof content !== 'string' || !content.trim()) {
     return res.status(400).json({ ok: false, error: 'Field content (markdown) wajib diisi.' });
   }
-  try {
-    const targetPath = path.join(PROJECT_DOCS_ROOT, 'AGENTS.md');
-    await fs.promises.writeFile(targetPath, content, 'utf8');
-    res.json({
-      ok: true,
-      file: 'AGENTS.md',
-      path: targetPath,
-      bytes: Buffer.byteLength(content, 'utf8'),
-      updatedAt: new Date().toISOString(),
-    });
-  } catch (err) {
-    res.status(500).json({ ok: false, error: err.message });
+
+  const fileName = docType === 'agents' ? 'AGENTS.md' : 'PRD.md';
+  const commitMessage =
+    docType === 'agents'
+      ? 'docs: auto-update AGENTS.md dari generate/revisi klien'
+      : 'docs: auto-update PRD.md dari generate/revisi klien';
+  const targetPath = path.join(PROJECT_DOCS_ROOT, fileName);
+  const resolvedSlug = String(siteSlug || slug || '').trim();
+  const updatedAt = new Date().toISOString();
+  const bytes = Buffer.byteLength(content, 'utf8');
+
+  let localUpdated = false;
+  let diskError = null;
+
+  // 1. Penulisan langsung ke disk lokal saat tidak di Vercel
+  if (!IS_VERCEL) {
+    try {
+      await fs.promises.mkdir(PROJECT_DOCS_ROOT, { recursive: true });
+      await fs.promises.writeFile(targetPath, content, 'utf8');
+      localUpdated = true;
+    } catch (err) {
+      diskError = err && err.code ? `${err.code}: ${err.message}` : String(err);
+    }
   }
+
+  // 2. Auto-commit ke GitHub (aktif di Vercel maupun lokal jika GITHUB_TOKEN diset)
+  const githubResult = await commitDocToGitHub(fileName, content, commitMessage);
+  const githubSynced = Boolean(githubResult && githubResult.synced);
+
+  // 3. Fallback simpan ke PostgreSQL jika tidak menulis ke disk lokal
+  let savedToDb = false;
+  if (!localUpdated && resolvedSlug) {
+    try {
+      const column = docType === 'agents' ? 'agents_md' : 'prd_md';
+      const updateResult = await pool.query(
+        `UPDATE public.prompt_history
+         SET ${column} = $1
+         WHERE id = (
+           SELECT id FROM public.prompt_history
+           WHERE site_slug = $2
+           ORDER BY created_at DESC
+           LIMIT 1
+         )
+         RETURNING id`,
+        [content, resolvedSlug]
+      );
+
+      if (updateResult.rowCount > 0) {
+        savedToDb = true;
+      } else {
+        await pool.query(
+          `INSERT INTO public.prompt_history (site_slug, action_type, prompt_text, agents_md, prd_md)
+           VALUES ($1, $2, $3, $4, $5)`,
+          [
+            resolvedSlug,
+            String(actionType || (docType === 'prd' ? 'publish' : 'generate')),
+            String(promptText || `Sinkronisasi ${fileName} (${brandName || resolvedSlug})`),
+            docType === 'agents' ? content : null,
+            docType === 'prd' ? content : null,
+          ]
+        );
+        savedToDb = true;
+      }
+    } catch {
+      savedToDb = false;
+    }
+  }
+
+  const mode = localUpdated && githubSynced
+    ? 'local_disk_and_github'
+    : githubSynced
+      ? 'github_api'
+      : localUpdated
+        ? 'local_disk'
+        : 'serverless_db_fallback';
+
+  return res.json({
+    ok: true,
+    file: fileName,
+    mode,
+    localUpdated,
+    writtenToDisk: localUpdated,
+    githubSynced,
+    github: githubResult,
+    savedToDb,
+    path: localUpdated ? targetPath : null,
+    bytes,
+    updatedAt,
+    note: localUpdated && githubSynced
+      ? `${fileName} berhasil ditulis ke disk lokal dan di-commit ke GitHub.`
+      : githubSynced
+        ? `${fileName} berhasil di-commit otomatis ke repository GitHub.`
+        : localUpdated
+          ? `${fileName} berhasil ditulis langsung ke file proyek lokal.`
+          : IS_VERCEL
+            ? `Filesystem Vercel read-only (${githubResult.reason || 'GitHub dilewati'}); versi terbaru ${fileName} tersimpan di PostgreSQL.`
+            : `Penulisan disk dilewati (${diskError || 'unavailable'}); versi terbaru disimpan ke PostgreSQL.`,
+  });
+}
+
+// 8. Sinkronisasi Otomatis AGENTS.md (Prompt, Konteks Bisnis & Alur Kerja 3 AI Agent)
+app.post('/api/docs/agents', async (req, res) => {
+  return handleProjectDocSync('agents', req, res);
 });
 
 // 9. Sinkronisasi Otomatis PRD.md (Spesifikasi Hasil Akhir Website)
 app.post('/api/docs/prd', async (req, res) => {
-  const { content } = req.body || {};
-  if (typeof content !== 'string' || !content.trim()) {
-    return res.status(400).json({ ok: false, error: 'Field content (markdown) wajib diisi.' });
-  }
-  try {
-    const targetPath = path.join(PROJECT_DOCS_ROOT, 'PRD.md');
-    await fs.promises.writeFile(targetPath, content, 'utf8');
-    res.json({
-      ok: true,
-      file: 'PRD.md',
-      path: targetPath,
-      bytes: Buffer.byteLength(content, 'utf8'),
-      updatedAt: new Date().toISOString(),
-    });
-  } catch (err) {
-    res.status(500).json({ ok: false, error: err.message });
-  }
+  return handleProjectDocSync('prd', req, res);
 });
 
 // 10. Simpan Riwayat Prompt & Revisi Klien ke PostgreSQL (Sinkron Laptop & HP)
