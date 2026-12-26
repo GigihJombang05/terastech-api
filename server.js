@@ -9,8 +9,14 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: '5mb' }));
 
+const isLocalDb =
+  !process.env.DATABASE_URL ||
+  process.env.DATABASE_URL.includes('localhost') ||
+  process.env.DATABASE_URL.includes('127.0.0.1');
+
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
+  ssl: isLocalDb ? false : { rejectUnauthorized: false },
 });
 
 const PROJECT_DOCS_ROOT = path.resolve(__dirname, '..', 'ai-landing-generator');
@@ -48,7 +54,8 @@ app.post('/api/sites', async (req, res) => {
        SET brand_name = EXCLUDED.brand_name,
            business_flow_type = EXCLUDED.business_flow_type,
            data = EXCLUDED.data,
-           status = EXCLUDED.status
+           status = EXCLUDED.status,
+           updated_at = NOW()
        RETURNING *`,
       [slug, brandName, businessFlowType || 'lead_consultation', JSON.stringify(data), status]
     );
@@ -69,7 +76,31 @@ app.get('/api/sites/:slug', async (req, res) => {
   }
 });
 
-// 4. Simpan Transaksi / Booking Bisnis
+// 4. Hapus Website & Riwayat Terkait dari PostgreSQL
+app.delete('/api/sites/:slug', async (req, res) => {
+  const { slug } = req.params;
+  try {
+    // Hapus data turunan terlebih dahulu jika ada
+    await pool.query('DELETE FROM public.prompt_history WHERE site_slug = $1', [slug]).catch(() => { });
+    await pool.query('DELETE FROM public.business_orders WHERE site_slug = $1', [slug]).catch(() => { });
+    await pool.query('DELETE FROM public.payment_proofs WHERE site_slug = $1', [slug]).catch(() => { });
+
+    const result = await pool.query(
+      'DELETE FROM public.sites WHERE slug = $1 RETURNING slug',
+      [slug]
+    );
+
+    if (result.rowCount === 0) {
+      return res.status(404).json({ ok: false, error: 'Website tidak ditemukan di database' });
+    }
+
+    res.json({ ok: true, message: 'Website dan riwayat berhasil dihapus dari database', slug });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// 5. Simpan Transaksi / Booking Bisnis
 app.post('/api/orders', async (req, res) => {
   const {
     siteSlug,
@@ -122,7 +153,7 @@ app.post('/api/orders', async (req, res) => {
   }
 });
 
-// 5. Ambil Daftar Transaksi per Website
+// 6. Ambil Daftar Transaksi per Website
 app.get('/api/orders/:slug', async (req, res) => {
   try {
     const result = await pool.query(
@@ -135,7 +166,7 @@ app.get('/api/orders/:slug', async (req, res) => {
   }
 });
 
-// 6. Simpan Bukti Pembayaran QRIS
+// 7. Simpan Bukti Pembayaran QRIS
 app.post('/api/payment-proofs', async (req, res) => {
   const { siteSlug, slug, payerName, fileName, proofUrl, previewDataUrl } = req.body;
   try {
@@ -150,7 +181,7 @@ app.post('/api/payment-proofs', async (req, res) => {
   }
 });
 
-// 7. Sinkronisasi Otomatis AGENTS.md (Prompt & Riwayat Revisi Klien)
+// 8. Sinkronisasi Otomatis AGENTS.md (Prompt & Riwayat Revisi Klien)
 app.post('/api/docs/agents', async (req, res) => {
   const { content } = req.body || {};
   if (typeof content !== 'string' || !content.trim()) {
@@ -171,7 +202,7 @@ app.post('/api/docs/agents', async (req, res) => {
   }
 });
 
-// 8. Sinkronisasi Otomatis PRD.md (Spesifikasi Hasil Akhir Website)
+// 9. Sinkronisasi Otomatis PRD.md (Spesifikasi Hasil Akhir Website)
 app.post('/api/docs/prd', async (req, res) => {
   const { content } = req.body || {};
   if (typeof content !== 'string' || !content.trim()) {
@@ -192,7 +223,7 @@ app.post('/api/docs/prd', async (req, res) => {
   }
 });
 
-// 9. Simpan Riwayat Prompt & Revisi Klien ke PostgreSQL (Sinkron Laptop & HP)
+// 10. Simpan Riwayat Prompt & Revisi Klien ke PostgreSQL (Sinkron Laptop & HP)
 app.post('/api/history', async (req, res) => {
   const {
     siteSlug,
@@ -237,7 +268,7 @@ app.post('/api/history', async (req, res) => {
   }
 });
 
-// 10. Ambil Seluruh Riwayat Prompt & Revisi per Website (Terbaru ke Terlama)
+// 11. Ambil Seluruh Riwayat Prompt & Revisi per Website (Terbaru ke Terlama)
 app.get('/api/history/:slug', async (req, res) => {
   try {
     const result = await pool.query(
@@ -252,5 +283,11 @@ app.get('/api/history/:slug', async (req, res) => {
   }
 });
 
-const port = process.env.PORT || 4000;
-app.listen(port, () => console.log(`TerasTech API berjalan di http://localhost:${port}`));
+// Export untuk Vercel Serverless
+module.exports = app;
+
+// Jalankan server lokal hanya jika dieksekusi langsung (node server.js)
+if (require.main === module) {
+  const port = process.env.PORT || 4000;
+  app.listen(port, () => console.log(`TerasTech API berjalan di http://localhost:${port}`));
+}
